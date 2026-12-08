@@ -213,7 +213,7 @@ struct yolo_staging {
 	u32			shard_id;	/* which shard shard_dentry belongs to */
 	u64			shard_epoch;	/* invalidation count, under shard_lock */
 	atomic_t		gen;		/* bumped on each snapshot; triggers re-COW */
-	atomic_t		fd_count;	/* open staging write fds */
+	atomic_t		fd_count;	/* staged-write opens (O_WRONLY/O_RDWR bits, incl. accmode 3) */
 	bool			dirty;		/* data records written since last P/T */
 };
 

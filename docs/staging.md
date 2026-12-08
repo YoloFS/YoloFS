@@ -11,8 +11,9 @@ Two invariants simplify the kernel-side design. Both are **enforced** in
 the kernel, not merely assumed.
 
 1. **No open file handles during view replacement.** Snapshot, restore, and
-   travel ioctls reject with `-EBUSY` if any staging fds are open
-   (`sbi->staging_fd_count > 0`).
+   travel ioctls reject with `-EBUSY` if any staged-write fds are open
+   (`sbi->staging_fd_count > 0`; an open counts when its access mode has
+   the `O_WRONLY`/`O_RDWR` bits, which includes access mode 3).
    The CLI naturally satisfies this by taking snapshots between `yolo run -- <cmd>`
    invocations, never while agent processes are running. This means
    `sbi->gen` cannot change while any staging fd is open, so the
@@ -122,7 +123,7 @@ yolofs.toml                       # config file in CWD (mount options + rules)
 All staging state lives in the structures below. Nothing is shared
 across mounts. The two design invariants (no open fds during snapshot,
 staged child dentries pinned) keep the state minimal: the file struct carries
-zero staging-specific fields; all staging truth lives in the overlay
+one staging field, `counted` (its `staging_fd_count` ref); all other staging truth lives in the overlay
 state on pinned VFS dentries, identified by `pinned == true` in the
 VFS `d_children` list.
 
@@ -135,7 +136,7 @@ VFS `d_children` list.
 | `sem` | rw\_semaphore serializing COW / re-COW, snapshot, and journal writes |
 | `next_ino` | Atomic counter for inode names (`1`, `2`, …). Mount-time restore advances it to the maximum inode id across every journal S record, including dead segments. |
 | `gen` | Atomic counter, starts at 0 on a fresh artifact and is restored from the journal for a surviving artifact. Bumped by each snapshot and travel ioctl. Compared against `staging_gen` on the inode at open time to decide COW / re-COW. |
-| `fd_count` | Atomic counter of open staging fds — opens that took the staged-write path (`O_WRONLY` or `O_RDWR` in the access mode, which includes access mode 3). Each such open records that it was counted in its `yolo_file_info`, and release decrements exactly when that record is set, so every close balances its own open. Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
+| `fd_count` | Atomic counter of opens taking the staged-write path (access mode includes `O_WRONLY`/`O_RDWR`, so mode 3 counts); release decrements per the open-time record (`yolo_file_info.counted`). Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
 | `dirty` | Boolean flag set on every data journal write (S/D/R), cleared on snapshot or travel. Used by `YOLO_SNAPSHOT_IF_CHANGED` to skip empty auto-snapshots. |
 
 **Per-inode** (`yolo_inode_info`) — one per cached inode:
@@ -164,8 +165,9 @@ on the dentry.
 | Field | Purpose |
 |-------|---------|
 | `lower_file` | Open file handle to the lower file. Always points at the correct inode (COW is resolved at open time, not deferred to write). |
+| `counted` | `bool`, set when the open took a `staging_fd_count` ref; `yolo_release` drops the ref exactly when set. |
 
-No staging-specific flags. Because no fd spans a snapshot boundary
+`counted` is the only staging field. Because no fd spans a snapshot boundary
 (enforced by `staging_fd_count`), the file handle established at open
 time is valid for the lifetime of the fd.
 
@@ -285,6 +287,7 @@ yolo_open(inode, file):
             atomic_inc(staging_fd_count)
             up_read(staging_sem)
             file_info->lower_file = yolo_open_staged_lower(dentry, file->f_flags)
+            file_info->counted = true          // on successful open
 
         else:
             // Needs COW (base file, redirect, or stale inode).
@@ -300,15 +303,15 @@ yolo_open(inode, file):
             // backing, YOLO_I(inode)->staging_gen, dentry lower_path
             up_write(staging_sem)
             file_info->lower_file = new_file
+            file_info->counted = true          // on successful open
 
     else:
         // Read-only: open the lower file the dentry points to.
         file_info->lower_file = open(lower_file, O_RDONLY)
 
 yolo_release(inode, file):
-    // Decrement by the record set at open, not by FMODE_WRITE: access mode 3
-    // (O_ACCMODE) takes the staged-write path above yet carries neither
-    // FMODE_READ nor FMODE_WRITE, so f_mode alone would leave it counted.
+    // By the open-time record, not FMODE_WRITE: access mode 3 is counted
+    // above yet carries no FMODE_WRITE.
     if file_info->counted:
         atomic_dec(staging_fd_count)
 
