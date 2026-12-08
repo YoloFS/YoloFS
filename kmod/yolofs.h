@@ -272,6 +272,7 @@ struct yolo_dentry_info {
 
 struct yolo_file_info {
 	struct file		*lower_file;
+	bool			counted;	/* holds a staging.fd_count ref */
 };
 
 struct yolo_dir_info {

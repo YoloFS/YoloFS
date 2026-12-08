@@ -58,12 +58,18 @@ static struct file *yolo_open_staged_lower(struct dentry *dentry,
 
 /* Open the right file for a staged regular file.
  * COW is resolved at open time — write_iter and mmap are pure pass-throughs.
+ *
+ * On a successful staged-write open, sets *counted: the caller stores it in
+ * yolo_file_info so yolo_release() drops exactly the fd_count ref taken here.
+ * Access mode 3 (O_ACCMODE) takes this path but carries no FMODE_WRITE, so
+ * release must not decide by f_mode.
  */
 static struct file *yolo_open_staged(struct yolo_sb_info *sbi,
 				     struct dentry *dentry,
-				     struct file *file)
+				     struct file *file, bool *counted)
 {
 	struct file *new_file = NULL;
+	struct file *f;
 	bool truncate;
 	int err;
 
@@ -76,7 +82,9 @@ static struct file *yolo_open_staged(struct yolo_sb_info *sbi,
 	if (yolo_dentry_is_current(dentry, sbi)) {
 		atomic_inc(&sbi->staging.fd_count);
 		up_read(&sbi->staging.sem);
-		return yolo_open_staged_lower(dentry, sbi, file->f_flags);
+		f = yolo_open_staged_lower(dentry, sbi, file->f_flags);
+		*counted = !IS_ERR(f);
+		return f;
 	}
 	up_read(&sbi->staging.sem);
 
@@ -89,7 +97,9 @@ static struct file *yolo_open_staged(struct yolo_sb_info *sbi,
 	if (yolo_dentry_is_current(dentry, sbi)) {
 		atomic_inc(&sbi->staging.fd_count);
 		up_write(&sbi->staging.sem);
-		return yolo_open_staged_lower(dentry, sbi, file->f_flags);
+		f = yolo_open_staged_lower(dentry, sbi, file->f_flags);
+		*counted = !IS_ERR(f);
+		return f;
 	}
 
 	atomic_inc(&sbi->staging.fd_count);
@@ -101,6 +111,7 @@ static struct file *yolo_open_staged(struct yolo_sb_info *sbi,
 		atomic_dec(&sbi->staging.fd_count);
 		return ERR_PTR(err);
 	}
+	*counted = true;
 	return new_file;
 }
 
@@ -135,7 +146,7 @@ static int yolo_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 
 	if (sbi->staging.enabled) {
-		lower_file = yolo_open_staged(sbi, dentry, file);
+		lower_file = yolo_open_staged(sbi, dentry, file, &fi->counted);
 	} else {
 		lower_file = yolo_open_lower(dentry, file->f_flags);
 	}
@@ -248,11 +259,11 @@ static int yolo_release(struct inode *inode, struct file *file)
 	struct yolo_file_info *fi = YOLO_F(file);
 
 	if (fi) {
-		struct yolo_sb_info *sbi = YOLO_SB(inode->i_sb);
-
-		/* Decrement staging fd count for write-mode opens */
-		if (sbi->staging.enabled && (file->f_mode & FMODE_WRITE))
-			atomic_dec(&sbi->staging.fd_count);
+		/* Drop the fd_count ref this open took, if any (see
+		 * yolo_open_staged): decided by the open-time record, so access
+		 * mode 3 — counted at open, no FMODE_WRITE — balances too. */
+		if (fi->counted)
+			atomic_dec(&YOLO_SB(inode->i_sb)->staging.fd_count);
 
 		if (fi->lower_file)
 			fput(fi->lower_file);

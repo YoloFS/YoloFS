@@ -135,7 +135,7 @@ VFS `d_children` list.
 | `sem` | rw\_semaphore serializing COW / re-COW, snapshot, and journal writes |
 | `next_ino` | Atomic counter for inode names (`1`, `2`, …). Mount-time restore advances it to the maximum inode id across every journal S record, including dead segments. |
 | `gen` | Atomic counter, starts at 0 on a fresh artifact and is restored from the journal for a surviving artifact. Bumped by each snapshot and travel ioctl. Compared against `staging_gen` on the inode at open time to decide COW / re-COW. |
-| `fd_count` | Atomic counter of open staging fds (opened for write). Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
+| `fd_count` | Atomic counter of open staging fds — opens that took the staged-write path (`O_WRONLY` or `O_RDWR` in the access mode, which includes access mode 3). Each such open records that it was counted in its `yolo_file_info`, and release decrements exactly when that record is set, so every close balances its own open. Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
 | `dirty` | Boolean flag set on every data journal write (S/D/R), cleared on snapshot or travel. Used by `YOLO_SNAPSHOT_IF_CHANGED` to skip empty auto-snapshots. |
 
 **Per-inode** (`yolo_inode_info`) — one per cached inode:
@@ -306,7 +306,10 @@ yolo_open(inode, file):
         file_info->lower_file = open(lower_file, O_RDONLY)
 
 yolo_release(inode, file):
-    if file was opened for write:
+    // Decrement by the record set at open, not by FMODE_WRITE: access mode 3
+    // (O_ACCMODE) takes the staged-write path above yet carries neither
+    // FMODE_READ nor FMODE_WRITE, so f_mode alone would leave it counted.
+    if file_info->counted:
         atomic_dec(staging_fd_count)
 
 yolo_write_iter(kiocb, iov_iter):

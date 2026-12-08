@@ -29,6 +29,29 @@ fn snapshot_rejects_while_staging_fd_open() {
         .expect("snapshot should succeed after fd close");
 }
 
+/// Access mode 3 (O_ACCMODE) checks read+write permission but grants neither
+/// FMODE_READ nor FMODE_WRITE. It takes the staged-write open path, so closing
+/// it must release that staging fd ref: snapshot succeeds after close.
+#[test]
+fn snapshot_succeeds_after_accmode3_open_close() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let s = YoloSession::new().expect("session setup");
+    fs::write(s.mnt_path("hello.txt"), "modified\n").expect("write");
+
+    let path = std::ffi::CString::new(s.mnt_path("hello.txt").as_os_str().as_bytes()).unwrap();
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_ACCMODE) };
+    assert!(
+        fd >= 0,
+        "open(O_ACCMODE): {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(unsafe { libc::close(fd) }, 0, "close");
+
+    s.cli(&["snapshot", "after-accmode3"])
+        .expect("snapshot should succeed after the access-mode-3 fd is closed");
+}
+
 /// Abort must fail with EBUSY while a staged file is held open.
 #[test]
 fn abort_rejects_while_staging_fd_open() {
