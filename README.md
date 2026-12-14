@@ -72,7 +72,7 @@ hooks.
 
 ## Quick start
 
-YoloFS needs Linux (kernel 6.8–7.x) and `sudo` to install its kernel module.
+YoloFS needs Linux (kernel 6.8 or 7.0) and `sudo` to install its kernel module.
 To keep it off your own machine, use [the VM](#trying-it-in-a-vm).
 
 ```bash
@@ -170,7 +170,7 @@ make test                        # unit + e2e tests
 
 `./vm.py` runs an Ubuntu 24.04 QEMU VM (accelerated via KVM or HVF) with this
 repo shared at the same path — useful if you'd rather not load a development
-kernel module on your machine, or your kernel is outside the supported range:
+kernel module on your machine, or your kernel isn't 6.8 or 7.0:
 
 ```bash
 ./vm.py                          # boot the VM (downloads the image on first run) + SSH shell
