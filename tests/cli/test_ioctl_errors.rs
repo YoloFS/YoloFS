@@ -1,4 +1,7 @@
 use crate::helpers::YoloSession;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use nix::unistd::close;
 use std::fs;
 use std::fs::OpenOptions;
 
@@ -123,4 +126,48 @@ fn commit_rejects_while_staging_fd_open() {
     drop(_fd);
     s.cli(&["commit"])
         .expect("commit should succeed after fd close");
+}
+
+/// An access-mode-3 (O_ACCMODE) open is counted as a staging fd (it passes
+/// the read+write permission check), but the kernel gives it neither
+/// FMODE_READ nor FMODE_WRITE. While open it must block snapshot; once
+/// closed it must release the count, or every later snapshot fails with EBUSY.
+#[test]
+fn snapshot_rejects_while_accmode_fd_open() {
+    let s = YoloSession::new().expect("session setup");
+
+    fs::write(s.mnt_path("hello.txt"), "modified\n").expect("write");
+
+    let fd = open(&s.mnt_path("hello.txt"), OFlag::O_ACCMODE, Mode::empty())
+        .expect("open staged file with access mode 3");
+
+    let (ok, _, stderr) = s.cli_output(&["snapshot", "should-fail"]).unwrap();
+    assert!(!ok, "snapshot should fail while access-mode-3 fd is open");
+    assert!(
+        stderr.contains("Device or resource busy"),
+        "should report EBUSY: {stderr}"
+    );
+
+    close(fd).expect("close");
+    s.cli(&["snapshot", "after-close"])
+        .expect("snapshot should succeed after access-mode-3 fd close");
+}
+
+/// Same as above for a file not yet staged: the mode-3 open takes the COW
+/// path, and closing it must still release the count. Base stays untouched.
+#[test]
+fn snapshot_succeeds_after_accmode_fd_closed_on_base_file() {
+    let s = YoloSession::new().expect("session setup");
+
+    let fd = open(&s.mnt_path("hello.txt"), OFlag::O_ACCMODE, Mode::empty())
+        .expect("open base file with access mode 3");
+    close(fd).expect("close");
+
+    s.cli(&["snapshot", "after-close"])
+        .expect("snapshot should succeed after access-mode-3 fd close");
+    assert_eq!(
+        fs::read_to_string(s.base_path("hello.txt")).unwrap(),
+        "base content\n",
+        "access-mode-3 open must not change base"
+    );
 }

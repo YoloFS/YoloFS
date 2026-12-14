@@ -12,7 +12,7 @@ the kernel, not merely assumed.
 
 1. **No open file handles during view replacement.** Snapshot, restore, and
    travel ioctls reject with `-EBUSY` if any staging fds are open
-   (`sbi->staging_fd_count > 0`).
+   (`sbi->staging.fd_count > 0`).
    The CLI naturally satisfies this by taking snapshots between `yolo run -- <cmd>`
    invocations, never while agent processes are running. This means
    `sbi->gen` cannot change while any staging fd is open, so the
@@ -76,7 +76,7 @@ renamed-over. The ioctl writes no journal record.
 
 Restore runs for every surviving artifact, including an empty current tree,
 because generation continuity is independent of whether anything is currently
-staged. The kernel rejects restore and travel while staging write fds are
+staged. The kernel rejects restore and travel while staging fds are
 open. Both operations replace the view through the same guarded helper.
 RESTORE stamps each injected staged inode by `cow_ino_floor`: inos at or
 below the floor (content retained by a snapshot) stamp one generation behind
@@ -135,7 +135,7 @@ VFS `d_children` list.
 | `sem` | rw\_semaphore serializing COW / re-COW, snapshot, and journal writes |
 | `next_ino` | Atomic counter for inode names (`1`, `2`, …). Mount-time restore advances it to the maximum inode id across every journal S record, including dead segments. |
 | `gen` | Atomic counter, starts at 0 on a fresh artifact and is restored from the journal for a surviving artifact. Bumped by each snapshot and travel ioctl. Compared against `staging_gen` on the inode at open time to decide COW / re-COW. |
-| `fd_count` | Atomic counter of open staging fds (opened for write). Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
+| `fd_count` | Atomic counter of open staging fds: opens whose access mode includes `O_WRONLY` or `O_RDWR` (so also access mode 3, `O_ACCMODE`). Snapshot, restore, and travel reject with `-EBUSY` when > 0. |
 | `dirty` | Boolean flag set on every data journal write (S/D/R), cleared on snapshot or travel. Used by `YOLO_SNAPSHOT_IF_CHANGED` to skip empty auto-snapshots. |
 
 **Per-inode** (`yolo_inode_info`) — one per cached inode:
@@ -166,7 +166,7 @@ on the dentry.
 | `lower_file` | Open file handle to the lower file. Always points at the correct inode (COW is resolved at open time, not deferred to write). |
 
 No staging-specific flags. Because no fd spans a snapshot boundary
-(enforced by `staging_fd_count`), the file handle established at open
+(enforced by `staging.fd_count`), the file handle established at open
 time is valid for the lifetime of the fd.
 
 ## Path Resolution
@@ -263,7 +263,7 @@ time via the dcache. `open()` receives a dentry already pointing at
 the right lower inode.
 
 COW and re-COW are resolved at **open time**, not deferred to the first
-write. Because no fd spans a snapshot boundary (enforced by `staging_fd_count`),
+write. Because no fd spans a snapshot boundary (enforced by `staging.fd_count`),
 `sbi->gen` is stable for the lifetime of the fd, so the decision
 made at open time is final. This makes `write_iter` and `mmap` pure
 pass-throughs with zero staging logic.
@@ -282,7 +282,7 @@ yolo_open(inode, file):
         if YOLO_D(dentry)->backing == YOLO_BACKING_STAGED && YOLO_I(d_inode(dentry))->staging_gen >= sbi->gen:
             // Inode is current — open it directly (O_TRUNC truncates in place).
             down_read(staging_sem)
-            atomic_inc(staging_fd_count)
+            atomic_inc(staging.fd_count)
             up_read(staging_sem)
             file_info->lower_file = yolo_open_staged_lower(dentry, file->f_flags)
 
@@ -293,7 +293,7 @@ yolo_open(inode, file):
             down_write(staging_sem)
             // Re-check kind under sem — a concurrent open may have
             // already COW'd this file since our check above.
-            atomic_inc(staging_fd_count)
+            atomic_inc(staging.fd_count)
             new_file = yolo_do_cow(sbi, dentry, flags, O_TRUNC in flags)
             // yolo_do_cow appends the journal record first (a failed append
             // fails the open with nothing published), then updates: dentry
@@ -303,11 +303,12 @@ yolo_open(inode, file):
 
     else:
         // Read-only: open the lower file the dentry points to.
-        file_info->lower_file = open(lower_file, O_RDONLY)
+        file_info->lower_file = open(lower_file, file->f_flags)
 
 yolo_release(inode, file):
-    if file was opened for write:
-        atomic_dec(staging_fd_count)
+    // Same f_flags test as open (not FMODE_WRITE, which access mode 3 lacks).
+    if staging enabled && file->f_flags & (O_WRONLY | O_RDWR):
+        atomic_dec(staging.fd_count)
 
 yolo_write_iter(kiocb, iov_iter):
     // Pure pass-through — COW already resolved at open time.
@@ -337,6 +338,7 @@ yolo_mmap(file, vma):
 2. `O_RDONLY` → open the resolved lower file (staged inode or base).
 3. `O_RDWR`/`O_WRONLY` without truncate (rare: `sed -i`, `dd`, append) →
    COW at open if base file or stale inode; otherwise open inode directly.
+   Access mode 3 (`O_ACCMODE`) has both bits set and takes this path too.
 
 ## Create / Mkdir / Symlink Path
 
@@ -781,7 +783,7 @@ This is the re-COW mechanism.
 
 1. Returns `-EOPNOTSUPP` if `staging` is disabled (snapshots require staging).
 2. Takes `staging_sem` write lock.
-3. If `staging_fd_count > 0`, releases sem and returns `-EBUSY`.
+3. If `staging.fd_count > 0`, releases sem and returns `-EBUSY`.
 4. Increments `sbi->gen` (atomic counter) — for re-COW stamping and the
    returned gen, not the journal.
 5. Appends `P\0<name>\n` to the journal.
@@ -791,7 +793,7 @@ This is the re-COW mechanism.
 No staged dentries change. No caches invalidated. The write lock on
 `staging_sem` ensures no open-for-write is mid-flight when the generation
 is bumped (open-for-write holds at least a read lock while incrementing
-`staging_fd_count`).
+`staging.fd_count`).
 
 The name defaults to `"after <cmd>"` when auto-snapshotting via `yolo run -- <cmd>`
 (e.g., `"after make build"`), or a human-readable timestamp like
@@ -828,7 +830,7 @@ The same function handles both cases; no separate re-COW path.
 on the inode after a successful COW, and pins the dentry with `dget()`
 if not already staged.
 
-Because no fd spans a snapshot boundary (enforced by `staging_fd_count`),
+Because no fd spans a snapshot boundary (enforced by `staging.fd_count`),
 the write and mmap paths need no COW checks — they are pure pass-throughs.
 
 **Multiple snapshots between opens** work naturally: if N snapshots occur

@@ -24,8 +24,8 @@ static struct file *yolo_open_lower(struct dentry *dentry, int flags)
 }
 
 /*
- * Open a staged inode via lower_path, incrementing staging_fd_count.
- * On error, decrements the count and returns ERR_PTR.
+ * Open a staged inode via lower_path.  The caller has already counted it
+ * in staging.fd_count; on error, uncounts it and returns ERR_PTR.
  *
  * dentry_open() does not apply O_TRUNC (that is normally done by the
  * VFS after f_op->open returns), and yolo_setattr intentionally strips
@@ -56,6 +56,16 @@ static struct file *yolo_open_staged_lower(struct dentry *dentry,
 	return f;
 }
 
+/*
+ * Whether an open is counted in staging.fd_count (and COW'd at open time).
+ * Tests f_flags, not f_mode, so open and release agree for access mode 3
+ * (no FMODE_READ/WRITE); F_SETFL cannot change the access mode.
+ */
+static bool yolo_open_stages(const struct file *file)
+{
+	return file->f_flags & (O_WRONLY | O_RDWR);
+}
+
 /* Open the right file for a staged regular file.
  * COW is resolved at open time — write_iter and mmap are pure pass-throughs.
  */
@@ -67,7 +77,7 @@ static struct file *yolo_open_staged(struct yolo_sb_info *sbi,
 	bool truncate;
 	int err;
 
-	if (!(file->f_flags & (O_WRONLY | O_RDWR)))
+	if (!yolo_open_stages(file))
 		return yolo_open_lower(dentry, file->f_flags);
 
 	/* Fast path: inode is current — open directly.
@@ -250,8 +260,8 @@ static int yolo_release(struct inode *inode, struct file *file)
 	if (fi) {
 		struct yolo_sb_info *sbi = YOLO_SB(inode->i_sb);
 
-		/* Decrement staging fd count for write-mode opens */
-		if (sbi->staging.enabled && (file->f_mode & FMODE_WRITE))
+		/* Uncount the opens yolo_open_staged() counted */
+		if (sbi->staging.enabled && yolo_open_stages(file))
 			atomic_dec(&sbi->staging.fd_count);
 
 		if (fi->lower_file)
